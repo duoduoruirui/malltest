@@ -313,37 +313,65 @@ public class OmsPortalOrderServiceImpl implements OmsPortalOrderService {
 
     @Override
     public void cancelOrder(Long orderId) {
-        //查询未付款的取消订单
+        // 1. 查询未付款的订单（且未被逻辑删除）
         OmsOrderExample example = new OmsOrderExample();
-        example.createCriteria().andIdEqualTo(orderId).andStatusEqualTo(0).andDeleteStatusEqualTo(0);
+        example.createCriteria()
+                .andIdEqualTo(orderId)
+                .andStatusEqualTo(0)
+                .andDeleteStatusEqualTo(0);
         List<OmsOrder> cancelOrderList = orderMapper.selectByExample(example);
+
+        // 幂等性处理：如果没查到订单，说明可能已经被取消过，直接返回
         if (CollectionUtils.isEmpty(cancelOrderList)) {
             return;
         }
+
         OmsOrder cancelOrder = cancelOrderList.get(0);
         if (cancelOrder != null) {
-            //修改订单状态为取消
+            // 2. 修改订单状态为取消（状态 4 代表已关闭/已取消）
             cancelOrder.setStatus(4);
+            cancelOrder.setModifyTime(new Date()); // 建议记录修改时间
             orderMapper.updateByPrimaryKeySelective(cancelOrder);
+
+            // 3. 查询订单下的所有商品明细（SKU）
             OmsOrderItemExample orderItemExample = new OmsOrderItemExample();
             orderItemExample.createCriteria().andOrderIdEqualTo(orderId);
             List<OmsOrderItem> orderItemList = orderItemMapper.selectByExample(orderItemExample);
-            //解除订单商品库存锁定
+
+            // 4. 解除商品库存锁定
             if (!CollectionUtils.isEmpty(orderItemList)) {
                 for (OmsOrderItem orderItem : orderItemList) {
-                    int count = portalOrderDao.releaseStockBySkuId(orderItem.getProductSkuId(),orderItem.getProductQuantity());
-                    if(count==0){
-                        Asserts.fail("库存不足，无法释放！");
+                    int count = portalOrderDao.releaseStockBySkuId(
+                            orderItem.getProductSkuId(),
+                            orderItem.getProductQuantity()
+                    );
+
+                    // 【核心优化点】
+                    // 如果 count 为 0，说明数据库 lock_stock 不足或已经归零。
+                    // 这里不再抛出异常，防止 RabbitMQ 陷入死循环。
+                    if (count == 0) {
+                        log.warn("订单库存释放失败或已提前释放，orderId={}, skuId={}, qty={}",
+                                orderId, orderItem.getProductSkuId(), orderItem.getProductQuantity());
+                        // 此时不中断流程，继续处理后续的优惠券和积分返还
                     }
                 }
             }
-            //修改优惠券使用状态
-            updateCouponStatus(cancelOrder.getCouponId(), cancelOrder.getMemberId(), 0);
-            //返还使用积分
-            if (cancelOrder.getUseIntegration() != null) {
-                UmsMember member = memberService.getById(cancelOrder.getMemberId());
-                memberService.updateIntegration(cancelOrder.getMemberId(), member.getIntegration() + cancelOrder.getUseIntegration());
+
+            // 5. 修改优惠券使用状态（还原为未使用状态 0）
+            if (cancelOrder.getCouponId() != null) {
+                updateCouponStatus(cancelOrder.getCouponId(), cancelOrder.getMemberId(), 0);
             }
+
+            // 6. 返还使用积分
+            if (cancelOrder.getUseIntegration() != null && cancelOrder.getUseIntegration() > 0) {
+                UmsMember member = memberService.getById(cancelOrder.getMemberId());
+                if (member != null) {
+                    memberService.updateIntegration(cancelOrder.getMemberId(),
+                            member.getIntegration() + cancelOrder.getUseIntegration());
+                }
+            }
+
+            log.info("订单取消处理成功，orderId: {}", orderId);
         }
     }
 
